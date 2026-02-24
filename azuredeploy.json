@@ -1,0 +1,1172 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "projectName": {
+      "type": "string",
+      "defaultValue": "finagent",
+      "maxLength": 10,
+      "metadata": {
+        "description": "Short project prefix \u2014 max 10 chars, lowercase alphanumeric only."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Primary Azure region. Recommended: swedencentral."
+      }
+    },
+    "openAiLocation": {
+      "type": "string",
+      "defaultValue": "swedencentral",
+      "allowedValues": [
+        "swedencentral",
+        "eastus",
+        "australiaeast"
+      ],
+      "metadata": {
+        "description": "Region for Azure OpenAI \u2014 must support gpt-4.1-mini and text-embedding-ada-002."
+      }
+    },
+    "gpt41MiniVersion": {
+      "type": "string",
+      "defaultValue": "2025-04-14",
+      "metadata": {
+        "description": "Model version for gpt-4.1-mini deployment."
+      }
+    },
+    "embeddingModelVersion": {
+      "type": "string",
+      "defaultValue": "2",
+      "metadata": {
+        "description": "Model version for text-embedding-ada-002 deployment."
+      }
+    }
+  },
+  "variables": {
+    "storageAccountName": "[take(concat(parameters('projectName'), 'store', uniqueString(resourceGroup().id)), 24)]",
+    "openAiAccountName": "[concat(parameters('projectName'), '-oai-', uniqueString(resourceGroup().id))]",
+    "docIntelName": "[concat(parameters('projectName'), '-docint-', uniqueString(resourceGroup().id))]",
+    "searchServiceName": "[concat(parameters('projectName'), '-search-', uniqueString(resourceGroup().id))]",
+    "cosmosAccountName": "[concat(parameters('projectName'), '-cosmos-', uniqueString(resourceGroup().id))]",
+    "serviceBusName": "[concat(parameters('projectName'), '-sb-', uniqueString(resourceGroup().id))]",
+    "keyVaultName": "[take(concat(parameters('projectName'), '-kv-', uniqueString(resourceGroup().id)), 24)]",
+    "acrName": "[concat(parameters('projectName'), 'acr', uniqueString(resourceGroup().id))]",
+    "containerEnvName": "[concat(parameters('projectName'), '-cae')]",
+    "workspaceName": "[concat(parameters('projectName'), '-law')]",
+    "appInsightsName": "[concat(parameters('projectName'), '-appins')]",
+    "foundryHubName": "[concat(parameters('projectName'), '-hub')]",
+    "foundryProjectName": "[concat(parameters('projectName'), '-project')]",
+    "agent1AppName": "[concat(parameters('projectName'), '-agent-ocr')]",
+    "agent2AppName": "[concat(parameters('projectName'), '-agent-categorise')]",
+    "agent3AppName": "[concat(parameters('projectName'), '-agent-report')]",
+    "inboxContainer": "receipts-inbox",
+    "processedContainer": "receipts-processed",
+    "reportsContainer": "reports-output",
+    "sbQueue1": "ocr-results",
+    "sbQueue2": "categorised-results",
+    "cosmosDbName": "financedb",
+    "cosmosContainerName": "transactions",
+    "roles": {
+      "storageBlobDataReader": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1')]",
+      "storageBlobDataContributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
+      "cogServicesUser": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'a97b65f3-24c7-4388-baec-2e87135dc908')]",
+      "cogServicesOpenAiUser": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd')]",
+      "sbDataSender": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '69a216fc-b8fb-44d8-bc22-1f3c2cd27a39')]",
+      "sbDataReceiver": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4f6d3b9b-027b-4f4c-9142-0e5a2a2247e0')]",
+      "kvSecretsUser": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e0')]",
+      "acrPull": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')]",
+      "searchIndexDataContributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '8ebe5a00-799e-43f5-93ac-243d3dce84a7')]",
+      "searchIndexDataReader": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '1407120a-92aa-4202-b7e9-c0e197c71c8f')]",
+      "searchServiceContributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7ca78c08-252a-4471-8644-bb5ff32d4ba0')]",
+      "azureMLDataScientist": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'f6c7c914-8db3-469d-8ca1-694a8f32e121')]"
+    },
+    "cosmosReaderRoleId": "[concat('/subscriptions/', subscription().subscriptionId, '/resourceGroups/', resourceGroup().name, '/providers/Microsoft.DocumentDB/databaseAccounts/', concat(parameters('projectName'), '-cosmos-', uniqueString(resourceGroup().id)), '/sqlRoleDefinitions/00000000-0000-0000-0000-000000000001')]",
+    "cosmosContributorRoleId": "[concat('/subscriptions/', subscription().subscriptionId, '/resourceGroups/', resourceGroup().name, '/providers/Microsoft.DocumentDB/databaseAccounts/', concat(parameters('projectName'), '-cosmos-', uniqueString(resourceGroup().id)), '/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002')]"
+  },
+  "resources": [
+    {
+      "comments": "Log Analytics Workspace \u2014 sink for App Insights and Container App logs",
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2022-10-01",
+      "name": "[variables('workspaceName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": {
+          "name": "PerGB2018"
+        },
+        "retentionInDays": 30
+      }
+    },
+    {
+      "comments": "Application Insights \u2014 OpenTelemetry exporter target (Challenge 03)",
+      "type": "Microsoft.Insights/components",
+      "apiVersion": "2020-02-02",
+      "name": "[variables('appInsightsName')]",
+      "location": "[parameters('location')]",
+      "kind": "web",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName'))]"
+      ],
+      "properties": {
+        "Application_Type": "web",
+        "WorkspaceResourceId": "[resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName'))]"
+      }
+    },
+    {
+      "comments": "Key Vault \u2014 RBAC model, stores Mistral Pixtral endpoint + API key",
+      "type": "Microsoft.KeyVault/vaults",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('keyVaultName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": {
+          "family": "A",
+          "name": "standard"
+        },
+        "tenantId": "[subscription().tenantId]",
+        "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
+        "softDeleteRetentionInDays": 7,
+        "enabledForDeployment": false,
+        "enabledForDiskEncryption": false,
+        "enabledForTemplateDeployment": false,
+        "publicNetworkAccess": "Enabled"
+      }
+    },
+    {
+      "comments": "Placeholder \u2014 update value after creating Pixtral endpoint in AI Foundry",
+      "type": "Microsoft.KeyVault/vaults/secrets",
+      "apiVersion": "2023-07-01",
+      "name": "[concat(variables('keyVaultName'), '/mistral-endpoint')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]"
+      ],
+      "properties": {
+        "value": "PLACEHOLDER_UPDATE_AFTER_DEPLOY",
+        "attributes": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "comments": "Placeholder \u2014 update value after creating Pixtral endpoint in AI Foundry",
+      "type": "Microsoft.KeyVault/vaults/secrets",
+      "apiVersion": "2023-07-01",
+      "name": "[concat(variables('keyVaultName'), '/mistral-api-key')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]"
+      ],
+      "properties": {
+        "value": "PLACEHOLDER_UPDATE_AFTER_DEPLOY",
+        "contentType": "application/secret",
+        "attributes": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "comments": "Storage Account \u2014 receipt inbox, processed, and report output containers",
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2023-01-01",
+      "name": "[variables('storageAccountName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard_LRS"
+      },
+      "kind": "StorageV2",
+      "properties": {
+        "allowBlobPublicAccess": false,
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true,
+        "accessTier": "Hot"
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-01-01",
+      "name": "[concat(variables('storageAccountName'), '/default/', variables('inboxContainer'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "publicAccess": "None"
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-01-01",
+      "name": "[concat(variables('storageAccountName'), '/default/', variables('processedContainer'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "publicAccess": "None"
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-01-01",
+      "name": "[concat(variables('storageAccountName'), '/default/', variables('reportsContainer'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "publicAccess": "None"
+      }
+    },
+    {
+      "comments": "Service Bus \u2014 typed message passing between OCR Agent and JSON Structuring Agent",
+      "type": "Microsoft.ServiceBus/namespaces",
+      "apiVersion": "2022-10-01-preview",
+      "name": "[variables('serviceBusName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard",
+        "tier": "Standard"
+      },
+      "properties": {}
+    },
+    {
+      "type": "Microsoft.ServiceBus/namespaces/queues",
+      "apiVersion": "2022-10-01-preview",
+      "name": "[concat(variables('serviceBusName'), '/', variables('sbQueue1'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "maxDeliveryCount": 5,
+        "lockDuration": "PT2M",
+        "defaultMessageTimeToLive": "PT1H"
+      }
+    },
+    {
+      "type": "Microsoft.ServiceBus/namespaces/queues",
+      "apiVersion": "2022-10-01-preview",
+      "name": "[concat(variables('serviceBusName'), '/', variables('sbQueue2'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "maxDeliveryCount": 5,
+        "lockDuration": "PT2M",
+        "defaultMessageTimeToLive": "PT1H"
+      }
+    },
+    {
+      "comments": "Document Intelligence \u2014 Approach C in Challenge 01 OCR comparison",
+      "type": "Microsoft.CognitiveServices/accounts",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('docIntelName')]",
+      "location": "[parameters('location')]",
+      "kind": "FormRecognizer",
+      "sku": {
+        "name": "S0"
+      },
+      "properties": {
+        "publicNetworkAccess": "Enabled",
+        "disableLocalAuth": true
+      }
+    },
+    {
+      "comments": "Azure OpenAI \u2014 gpt-4.1-mini (agents) + text-embedding-ada-002 (AI Search vectorization)",
+      "type": "Microsoft.CognitiveServices/accounts",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('openAiAccountName')]",
+      "location": "[parameters('openAiLocation')]",
+      "kind": "OpenAI",
+      "sku": {
+        "name": "S0"
+      },
+      "properties": {
+        "publicNetworkAccess": "Enabled",
+        "disableLocalAuth": true
+      }
+    },
+    {
+      "comments": "GPT-4.1-mini \u2014 used by JSON Structuring Agent and Report Agent",
+      "type": "Microsoft.CognitiveServices/accounts/deployments",
+      "apiVersion": "2023-05-01",
+      "name": "[concat(variables('openAiAccountName'), '/gpt-4.1-mini')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]"
+      ],
+      "sku": {
+        "name": "Standard",
+        "capacity": 40
+      },
+      "properties": {
+        "model": {
+          "format": "OpenAI",
+          "name": "gpt-4.1-mini",
+          "version": "[parameters('gpt41MiniVersion')]"
+        }
+      }
+    },
+    {
+      "comments": "text-embedding-ada-002 \u2014 vectorizes receipts for Azure AI Search in Challenge 01",
+      "type": "Microsoft.CognitiveServices/accounts/deployments",
+      "apiVersion": "2023-05-01",
+      "name": "[concat(variables('openAiAccountName'), '/text-embedding-ada-002')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts/deployments', variables('openAiAccountName'), 'gpt-4.1-mini')]"
+      ],
+      "sku": {
+        "name": "Standard",
+        "capacity": 120
+      },
+      "properties": {
+        "model": {
+          "format": "OpenAI",
+          "name": "text-embedding-ada-002",
+          "version": "[parameters('embeddingModelVersion')]"
+        }
+      }
+    },
+    {
+      "comments": "Azure AI Search \u2014 Standard SKU required for semantic ranking (Challenge 01 hybrid search)",
+      "type": "Microsoft.Search/searchServices",
+      "apiVersion": "2024-03-01-preview",
+      "name": "[variables('searchServiceName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "standard"
+      },
+      "properties": {
+        "replicaCount": 1,
+        "partitionCount": 1,
+        "publicNetworkAccess": "Enabled",
+        "semanticSearch": "free",
+        "disableLocalAuth": true
+      }
+    },
+    {
+      "comments": "Cosmos DB serverless \u2014 stores structured transaction records from JSON Structuring Agent",
+      "type": "Microsoft.DocumentDB/databaseAccounts",
+      "apiVersion": "2023-11-15",
+      "name": "[variables('cosmosAccountName')]",
+      "location": "[parameters('location')]",
+      "kind": "GlobalDocumentDB",
+      "properties": {
+        "databaseAccountOfferType": "Standard",
+        "disableLocalAuth": true,
+        "consistencyPolicy": {
+          "defaultConsistencyLevel": "Session"
+        },
+        "locations": [
+          {
+            "locationName": "[parameters('location')]",
+            "failoverPriority": 0,
+            "isZoneRedundant": false
+          }
+        ],
+        "capabilities": [
+          {
+            "name": "EnableServerless"
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlDatabases",
+      "apiVersion": "2023-11-15",
+      "name": "[concat(variables('cosmosAccountName'), '/', variables('cosmosDbName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosAccountName'))]"
+      ],
+      "properties": {
+        "resource": {
+          "id": "[variables('cosmosDbName')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers",
+      "apiVersion": "2023-11-15",
+      "name": "[concat(variables('cosmosAccountName'), '/', variables('cosmosDbName'), '/', variables('cosmosContainerName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases', variables('cosmosAccountName'), variables('cosmosDbName'))]"
+      ],
+      "properties": {
+        "resource": {
+          "id": "[variables('cosmosContainerName')]",
+          "partitionKey": {
+            "paths": [
+              "/userId"
+            ],
+            "kind": "Hash"
+          },
+          "indexingPolicy": {
+            "indexingMode": "consistent",
+            "automatic": true
+          }
+        }
+      }
+    },
+    {
+      "comments": "Azure Container Registry \u2014 stores agent-ocr, agent-categorise, agent-report, finance-ui images",
+      "type": "Microsoft.ContainerRegistry/registries",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('acrName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Basic"
+      },
+      "properties": {
+        "adminUserEnabled": false
+      }
+    },
+    {
+      "comments": "Container Apps Environment \u2014 hosts all agent containers and UI",
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('containerEnvName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName'))]",
+        "[resourceId('Microsoft.Insights/components', variables('appInsightsName'))]"
+      ],
+      "properties": {
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference(resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName')), '2022-10-01').customerId]",
+            "sharedKey": "[listKeys(resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName')), '2022-10-01').primarySharedKey]"
+          }
+        },
+        "daprAIConnectionString": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2014 OCR Agent using Mistral Pixtral (credentials from Key Vault)",
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('agent1AppName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]",
+        "configuration": {
+          "ingress": {
+            "external": false,
+            "targetPort": 8000,
+            "transport": "http"
+          },
+          "registries": [
+            {
+              "server": "[concat(variables('acrName'), '.azurecr.io')]",
+              "identity": "system"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "agent-ocr",
+              "image": "[concat(variables('acrName'), '.azurecr.io/agent-ocr:latest')]",
+              "resources": {
+                "cpu": 0.5,
+                "memory": "1Gi"
+              },
+              "env": [
+                {
+                  "name": "AZURE_STORAGE_ACCOUNT",
+                  "value": "[variables('storageAccountName')]"
+                },
+                {
+                  "name": "AZURE_KEY_VAULT_URI",
+                  "value": "[concat('https://', variables('keyVaultName'), '.vault.azure.net/')]"
+                },
+                {
+                  "name": "MISTRAL_ENDPOINT_SECRET_NAME",
+                  "value": "mistral-endpoint"
+                },
+                {
+                  "name": "MISTRAL_API_KEY_SECRET_NAME",
+                  "value": "mistral-api-key"
+                },
+                {
+                  "name": "MISTRAL_DEPLOYMENT_NAME",
+                  "value": "Pixtral-12B-2409"
+                },
+                {
+                  "name": "AZURE_DOCINT_ENDPOINT",
+                  "value": "[concat('https://', variables('docIntelName'), '.cognitiveservices.azure.com/')]"
+                },
+                {
+                  "name": "AZURE_OPENAI_ENDPOINT",
+                  "value": "[concat('https://', variables('openAiAccountName'), '.openai.azure.com/')]"
+                },
+                {
+                  "name": "AZURE_OPENAI_DEPLOYMENT",
+                  "value": "gpt-4.1-mini"
+                },
+                {
+                  "name": "AZURE_SEARCH_ENDPOINT",
+                  "value": "[concat('https://', variables('searchServiceName'), '.search.windows.net')]"
+                },
+                {
+                  "name": "AZURE_SEARCH_INDEX",
+                  "value": "finance-receipts"
+                },
+                {
+                  "name": "SERVICEBUS_NAMESPACE",
+                  "value": "[concat(variables('serviceBusName'), '.servicebus.windows.net')]"
+                },
+                {
+                  "name": "INBOX_CONTAINER",
+                  "value": "[variables('inboxContainer')]"
+                },
+                {
+                  "name": "PROCESSED_CONTAINER",
+                  "value": "[variables('processedContainer')]"
+                },
+                {
+                  "name": "OUTPUT_QUEUE",
+                  "value": "[variables('sbQueue1')]"
+                },
+                {
+                  "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                  "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": 0,
+            "maxReplicas": 3
+          }
+        }
+      }
+    },
+    {
+      "comments": "Agent 2 \u2014 JSON Structuring Agent using GPT-4.1-mini",
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('agent2AppName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]",
+        "configuration": {
+          "registries": [
+            {
+              "server": "[concat(variables('acrName'), '.azurecr.io')]",
+              "identity": "system"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "agent-categorise",
+              "image": "[concat(variables('acrName'), '.azurecr.io/agent-categorise:latest')]",
+              "resources": {
+                "cpu": 0.5,
+                "memory": "1Gi"
+              },
+              "env": [
+                {
+                  "name": "AZURE_OPENAI_ENDPOINT",
+                  "value": "[concat('https://', variables('openAiAccountName'), '.openai.azure.com/')]"
+                },
+                {
+                  "name": "AZURE_OPENAI_DEPLOYMENT",
+                  "value": "gpt-4.1-mini"
+                },
+                {
+                  "name": "AZURE_SEARCH_ENDPOINT",
+                  "value": "[concat('https://', variables('searchServiceName'), '.search.windows.net')]"
+                },
+                {
+                  "name": "AZURE_SEARCH_INDEX",
+                  "value": "finance-receipts"
+                },
+                {
+                  "name": "SERVICEBUS_NAMESPACE",
+                  "value": "[concat(variables('serviceBusName'), '.servicebus.windows.net')]"
+                },
+                {
+                  "name": "COSMOS_ENDPOINT",
+                  "value": "[concat('https://', variables('cosmosAccountName'), '.documents.azure.com:443/')]"
+                },
+                {
+                  "name": "INPUT_QUEUE",
+                  "value": "[variables('sbQueue1')]"
+                },
+                {
+                  "name": "OUTPUT_QUEUE",
+                  "value": "[variables('sbQueue2')]"
+                },
+                {
+                  "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                  "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": 0,
+            "maxReplicas": 3
+          }
+        }
+      }
+    },
+    {
+      "comments": "Agent 3 \u2014 Report Generator using GPT-4.1-mini",
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('agent3AppName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('containerEnvName'))]",
+        "configuration": {
+          "registries": [
+            {
+              "server": "[concat(variables('acrName'), '.azurecr.io')]",
+              "identity": "system"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "agent-report",
+              "image": "[concat(variables('acrName'), '.azurecr.io/agent-report:latest')]",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "AZURE_OPENAI_ENDPOINT",
+                  "value": "[concat('https://', variables('openAiAccountName'), '.openai.azure.com/')]"
+                },
+                {
+                  "name": "AZURE_OPENAI_DEPLOYMENT",
+                  "value": "gpt-4.1-mini"
+                },
+                {
+                  "name": "COSMOS_ENDPOINT",
+                  "value": "[concat('https://', variables('cosmosAccountName'), '.documents.azure.com:443/')]"
+                },
+                {
+                  "name": "SERVICEBUS_NAMESPACE",
+                  "value": "[concat(variables('serviceBusName'), '.servicebus.windows.net')]"
+                },
+                {
+                  "name": "INPUT_QUEUE",
+                  "value": "[variables('sbQueue2')]"
+                },
+                {
+                  "name": "STORAGE_ACCOUNT",
+                  "value": "[variables('storageAccountName')]"
+                },
+                {
+                  "name": "REPORTS_CONTAINER",
+                  "value": "[variables('reportsContainer')]"
+                },
+                {
+                  "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                  "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": 0,
+            "maxReplicas": 2
+          }
+        }
+      }
+    },
+    {
+      "comments": "Microsoft Foundry Hub \u2014 ai.azure.com workspace, hosts Foundry Agents (Challenge 02)",
+      "type": "Microsoft.MachineLearningServices/workspaces",
+      "apiVersion": "2024-04-01",
+      "name": "[variables('foundryHubName')]",
+      "location": "[parameters('location')]",
+      "kind": "Hub",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+        "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]",
+        "[resourceId('Microsoft.Insights/components', variables('appInsightsName'))]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]"
+      ],
+      "properties": {
+        "friendlyName": "Finance Agent Foundry Hub",
+        "description": "Microsoft Foundry Hub for the Personal Finance Agent hackathon",
+        "storageAccount": "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+        "keyVault": "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]",
+        "applicationInsights": "[resourceId('Microsoft.Insights/components', variables('appInsightsName'))]",
+        "containerRegistry": "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+        "publicNetworkAccess": "Enabled"
+      },
+      "sku": {
+        "name": "Basic",
+        "tier": "Basic"
+      }
+    },
+    {
+      "comments": "Microsoft Foundry Project \u2014 child of Hub, where agents are created and managed",
+      "type": "Microsoft.MachineLearningServices/workspaces",
+      "apiVersion": "2024-04-01",
+      "name": "[variables('foundryProjectName')]",
+      "location": "[parameters('location')]",
+      "kind": "Project",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]"
+      ],
+      "properties": {
+        "friendlyName": "Finance Agent Project",
+        "description": "Foundry Project for OCR Agent and JSON Structuring Agent",
+        "hubResourceId": "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]",
+        "publicNetworkAccess": "Enabled"
+      },
+      "sku": {
+        "name": "Basic",
+        "tier": "Basic"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Storage Blob Data Reader \u2014 read receipts from inbox container",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').storageBlobDataReader, resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')))]",
+      "scope": "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').storageBlobDataReader]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 read from receipts-inbox"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Storage Blob Data Contributor \u2014 move processed receipts",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').storageBlobDataContributor, resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')))]",
+      "scope": "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').storageBlobDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 write to receipts-processed"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Key Vault Secrets User \u2014 retrieve Mistral endpoint and API key",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').kvSecretsUser, resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName')))]",
+      "scope": "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').kvSecretsUser]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 read Mistral credentials from Key Vault"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Cognitive Services User \u2014 submit jobs to Document Intelligence",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').cogServicesUser, resourceId('Microsoft.CognitiveServices/accounts', variables('docIntelName')))]",
+      "scope": "[resourceId('Microsoft.CognitiveServices/accounts', variables('docIntelName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('docIntelName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').cogServicesUser]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 call Document Intelligence (Approach C)"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Cognitive Services OpenAI User \u2014 call GPT-4.1-mini vision",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').cogServicesOpenAiUser, resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName')))]",
+      "scope": "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').cogServicesOpenAiUser]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 call GPT-4.1-mini and generate embeddings"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Service Bus Data Sender \u2014 publish OCR results to ocr-results queue",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').sbDataSender, resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName')))]",
+      "scope": "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').sbDataSender]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 publish to ocr-results queue"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 Search Index Data Contributor \u2014 index vectorized receipts",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').searchIndexDataContributor, resourceId('Microsoft.Search/searchServices', variables('searchServiceName')))]",
+      "scope": "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').searchIndexDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 write vectorized receipt documents to AI Search index"
+      }
+    },
+    {
+      "comments": "Agent 1 \u2192 AcrPull \u2014 pull container image from ACR",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), variables('roles').acrPull, resourceId('Microsoft.ContainerRegistry/registries', variables('acrName')))]",
+      "scope": "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent1AppName'))]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').acrPull]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent1AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 1 \u2014 pull agent-ocr image from ACR"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 Service Bus Data Receiver \u2014 consume from ocr-results queue",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), variables('roles').sbDataReceiver, resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName')))]",
+      "scope": "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').sbDataReceiver]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 2 \u2014 consume from ocr-results queue"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 Service Bus Data Sender \u2014 publish structured results to categorised-results queue",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), variables('roles').sbDataSender, resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName')))]",
+      "scope": "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').sbDataSender]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 2 \u2014 publish to categorised-results queue"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 Cognitive Services OpenAI User \u2014 call GPT-4.1-mini for structuring",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), variables('roles').cogServicesOpenAiUser, resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName')))]",
+      "scope": "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').cogServicesOpenAiUser]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 2 \u2014 call GPT-4.1-mini for JSON structuring"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 Search Index Data Reader \u2014 hybrid search for historical context",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), variables('roles').searchIndexDataReader, resourceId('Microsoft.Search/searchServices', variables('searchServiceName')))]",
+      "scope": "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').searchIndexDataReader]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 2 \u2014 query AI Search for similar historical receipts"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 Cosmos DB Built-in Data Contributor \u2014 write structured transactions",
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
+      "apiVersion": "2023-11-15",
+      "name": "[concat(variables('cosmosAccountName'), '/', guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), 'cosmos-contributor', resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosAccountName'))))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers', variables('cosmosAccountName'), variables('cosmosDbName'), variables('cosmosContainerName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('cosmosContributorRoleId')]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "scope": "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosAccountName'))]"
+      }
+    },
+    {
+      "comments": "Agent 2 \u2192 AcrPull \u2014 pull agent-categorise image from ACR",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), variables('roles').acrPull, resourceId('Microsoft.ContainerRegistry/registries', variables('acrName')))]",
+      "scope": "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent2AppName'))]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').acrPull]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent2AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 2 \u2014 pull agent-categorise image from ACR"
+      }
+    },
+    {
+      "comments": "Agent 3 \u2192 Service Bus Data Receiver \u2014 consume from categorised-results queue",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), variables('roles').sbDataReceiver, resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName')))]",
+      "scope": "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent3AppName'))]",
+        "[resourceId('Microsoft.ServiceBus/namespaces', variables('serviceBusName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').sbDataReceiver]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 3 \u2014 consume from categorised-results queue"
+      }
+    },
+    {
+      "comments": "Agent 3 \u2192 Cognitive Services OpenAI User \u2014 call GPT-4.1-mini for report generation",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), variables('roles').cogServicesOpenAiUser, resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName')))]",
+      "scope": "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent3AppName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').cogServicesOpenAiUser]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 3 \u2014 call GPT-4.1-mini for budget report generation"
+      }
+    },
+    {
+      "comments": "Agent 3 \u2192 Storage Blob Data Contributor \u2014 write generated reports to reports-output",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), variables('roles').storageBlobDataContributor, resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')))]",
+      "scope": "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent3AppName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').storageBlobDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 3 \u2014 write monthly budget reports to reports-output container"
+      }
+    },
+    {
+      "comments": "Agent 3 \u2192 Cosmos DB Built-in Data Reader \u2014 read all transactions for report aggregation",
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
+      "apiVersion": "2023-11-15",
+      "name": "[concat(variables('cosmosAccountName'), '/', guid(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), 'cosmos-reader', resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosAccountName'))))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent3AppName'))]",
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers', variables('cosmosAccountName'), variables('cosmosDbName'), variables('cosmosContainerName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('cosmosReaderRoleId')]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "scope": "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosAccountName'))]"
+      }
+    },
+    {
+      "comments": "Agent 3 \u2192 AcrPull \u2014 pull agent-report image from ACR",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), variables('roles').acrPull, resourceId('Microsoft.ContainerRegistry/registries', variables('acrName')))]",
+      "scope": "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', variables('agent3AppName'))]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').acrPull]",
+        "principalId": "[reference(resourceId('Microsoft.App/containerApps', variables('agent3AppName')), '2023-05-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Agent 3 \u2014 pull agent-report image from ACR"
+      }
+    },
+    {
+      "comments": "Foundry Hub \u2192 Storage Blob Data Contributor \u2014 access blobs for agent artefacts",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), variables('roles').storageBlobDataContributor, resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')))]",
+      "scope": "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').storageBlobDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), '2024-04-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Foundry Hub \u2014 read/write storage for agent artefacts"
+      }
+    },
+    {
+      "comments": "Foundry Hub \u2192 Cognitive Services OpenAI User \u2014 Foundry Agents call GPT-4.1-mini",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), variables('roles').cogServicesOpenAiUser, resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName')))]",
+      "scope": "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiAccountName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').cogServicesOpenAiUser]",
+        "principalId": "[reference(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), '2024-04-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Foundry Hub \u2014 call Azure OpenAI on behalf of Foundry Agents"
+      }
+    },
+    {
+      "comments": "Foundry Hub \u2192 Search Index Data Contributor \u2014 agents access AI Search index",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), variables('roles').searchIndexDataContributor, resourceId('Microsoft.Search/searchServices', variables('searchServiceName')))]",
+      "scope": "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]",
+        "[resourceId('Microsoft.Search/searchServices', variables('searchServiceName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').searchIndexDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName')), '2024-04-01', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "description": "Foundry Hub \u2014 read and write AI Search index for agent knowledge base"
+      }
+    }
+  ],
+  "outputs": {
+    "storageAccountName": {
+      "type": "string",
+      "value": "[variables('storageAccountName')]"
+    },
+    "acrLoginServer": {
+      "type": "string",
+      "value": "[concat(variables('acrName'), '.azurecr.io')]"
+    },
+    "keyVaultName": {
+      "type": "string",
+      "value": "[variables('keyVaultName')]"
+    },
+    "keyVaultUri": {
+      "type": "string",
+      "value": "[concat('https://', variables('keyVaultName'), '.vault.azure.net/')]"
+    },
+    "containerEnvName": {
+      "type": "string",
+      "value": "[variables('containerEnvName')]"
+    },
+    "openAiEndpoint": {
+      "type": "string",
+      "value": "[concat('https://', variables('openAiAccountName'), '.openai.azure.com/')]"
+    },
+    "searchEndpoint": {
+      "type": "string",
+      "value": "[concat('https://', variables('searchServiceName'), '.search.windows.net')]"
+    },
+    "cosmosEndpoint": {
+      "type": "string",
+      "value": "[concat('https://', variables('cosmosAccountName'), '.documents.azure.com:443/')]"
+    },
+    "serviceBusHostname": {
+      "type": "string",
+      "value": "[concat(variables('serviceBusName'), '.servicebus.windows.net')]"
+    },
+    "aiHubId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.MachineLearningServices/workspaces', variables('foundryHubName'))]"
+    },
+    "appInsightsConnectionString": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
+    }
+  }
+}
